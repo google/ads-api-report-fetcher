@@ -13,14 +13,15 @@ jobs:
     environment:
       name: pypi
     permissions:
+      contents: read
       id-token: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@38f3f104447c67c051c4a08e39b64a148898af3a # v4
 
       - name: Get versions and check for change
         id: version_check
@@ -41,6 +42,70 @@ jobs:
         if: steps.version_check.outputs.should_publish == 'true'
         run: uv build py
 
-      - name: Publish to PyPI
+      - name: Authenticate to Google Cloud for OSS Exit Gate
         if: steps.version_check.outputs.should_publish == 'true'
-        run: uv publish py/dist/*
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: Set up Cloud SDK
+        if: steps.version_check.outputs.should_publish == 'true'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Clean up previous staging attempt for this version (if any)
+        if: steps.version_check.outputs.should_publish == 'true'
+        env:
+          PKG_VER: ${{ steps.version_check.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          if gcloud artifacts versions describe "${PKG_VER}" \
+            --package="google-ads-api-report-fetcher" \
+            --project="oss-exit-gate-prod" \
+            --location="us" \
+            --repository="ads-api-report-fetcher--pypi" >/dev/null 2>&1; then
+            gcloud artifacts versions delete "${PKG_VER}" \
+              --package="google-ads-api-report-fetcher" \
+              --project="oss-exit-gate-prod" \
+              --location="us" \
+              --repository="ads-api-report-fetcher--pypi" \
+              --quiet
+          fi
+
+      - name: Stage distributions to OSS Exit Gate
+        if: steps.version_check.outputs.should_publish == 'true'
+        env:
+          AUTH_TOKEN: ${{ steps.auth.outputs.auth_token }}
+        run: |
+          set -euo pipefail
+          uv publish \
+            --publish-url "https://us-python.pkg.dev/oss-exit-gate-prod/ads-api-report-fetcher--pypi/" \
+            --username oauth2accesstoken \
+            --password "${AUTH_TOKEN}" \
+            py/dist/*
+
+      - name: Upload OSS Exit Gate manifest
+        if: steps.version_check.outputs.should_publish == 'true'
+        env:
+          PKG_VER: ${{ steps.version_check.outputs.new_version }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          cat <<EOF > manifest.json
+          {
+            "publish_all": false,
+            "publishing_groups": [
+              {
+                "packages": [
+                  {
+                    "name": "google-ads-api-report-fetcher",
+                    "version": "${PKG_VER}"
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+          gcloud storage cp manifest.json \
+            "gs://oss-exit-gate-prod-projects-bucket/ads-api-report-fetcher/pypi/manifests/manifest-${PKG_VER}-${RUN_ID}-${RUN_ATTEMPT}.json"
